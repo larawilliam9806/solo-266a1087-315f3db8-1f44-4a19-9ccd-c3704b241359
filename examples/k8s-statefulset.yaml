@@ -1,0 +1,78 @@
+# Reference mapping between the drill API and the real Kubernetes objects it
+# simulates. This manifest is NOT applied by the drill (the drill runs an
+# in-process fake cloud); it documents the production shape the API mirrors.
+#
+#   POST /api/v1/drills
+#     name        -> StatefulSet metadata.name / Pod name (statefulset/<name>)
+#     zones[]     -> allowed topology.kubernetes.io/zone values for the Pod's
+#                    node selection / volume topology
+#     size_gib    -> volumeClaimTemplate.resources.requests.storage
+#     timeout     -> the drill's wait for the cloud CreateVolume result before
+#                    treating the attempt as timed out and failing over
+#
+#   Drill bound response
+#     bound_volume_id -> the cloud disk volumeHandle written to the PV
+#     bound_zone      -> topology.kubernetes.io/zone of the bound PV
+#
+# In the real path a provisioner watches the PVC, calls the cloud CreateVolume
+# (async), binds a PV, and on timeout+failover must reconcile the orphaned
+# volume exactly like app/provisioner.py + app/simcloud.py do in the drill.
+apiVersion: v1
+kind: StorageClass
+metadata:
+  name: stateful-disk-drill
+provisioner: disk.example.com/zone-aware
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  # The drill's two built-in AZs correspond to these topology domains.
+  zones: az-a,az-b
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: web-stateful
+  labels:
+    app: web-stateful
+spec:
+  serviceName: web-stateful
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web-stateful
+  template:
+    metadata:
+      labels:
+        app: web-stateful
+    spec:
+      # Caller-submitted runnable zones are expressed as node topology
+      # constraints (plus the StorageClass topology). The drill's failover
+      # models the provisioner picking another zone when the first create
+      # does not complete in time.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: web-stateful
+      containers:
+        - name: web
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+              name: http
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: stateful-disk-drill
+        resources:
+          requests:
+            # Equivalent to the drill request "size_gib": 10
+            storage: 10Gi

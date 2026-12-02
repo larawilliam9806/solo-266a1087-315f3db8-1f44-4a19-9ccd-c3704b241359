@@ -1,0 +1,38 @@
+# Docker Compose for the Kubernetes stateful-Pod disk-provisioning drill API.
+#
+#   docker compose up --build
+#   curl http://127.0.0.1:8000/healthz
+#   bash scripts/demo.sh          # from the host (uses the published port)
+#
+# The two built-in availability zones each have a 20 GiB capacity cap so the
+# timeout/failover and over-commit behaviour is easy to observe with 10 GiB
+# PVCs. Override any value via the environment or a .env file.
+
+services:
+  disk-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: disk-provision-drill:1.0.0
+    container_name: disk-provision-drill
+    restart: unless-stopped
+    ports:
+      - "${DRILL_PORT:-8000}:8000"
+    environment:
+      # Two capped AZs, JSON object form: {"az-a": <GiB>, "az-b": <GiB>}
+      ZONE_CAPACITIES: '{"az-a": 20, "az-b": 20}'
+      # Default wait before a create attempt is declared timed out (per-request
+      # create_timeout_seconds overrides this).
+      CREATE_TIMEOUT_SECONDS: "2"
+      # Delay between delete retries after a simulated delete failure.
+      DELETE_RETRY_DELAY_SECONDS: "1"
+      # Poll interval when a failover waits for capacity to free.
+      WAIT_POLL_SECONDS: "0.5"
+      HOST: "0.0.0.0"
+      PORT: "8000"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      start_period: 3s
+      retries: 10
