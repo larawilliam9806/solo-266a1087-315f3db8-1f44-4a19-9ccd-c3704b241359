@@ -51,6 +51,13 @@ def _float_env(name: str, default: float, minimum: float = 0.0) -> float:
     return value
 
 
+def _int_env(name: str, default: int, minimum: int = 0) -> int:
+    value = int(os.getenv(name, str(default)))
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     zone_capacities: dict[str, int]
@@ -59,6 +66,7 @@ class Settings:
     wait_poll_seconds: float
     auto_create_delay_seconds: float
     auto_delete_delay_seconds: float
+    retention_max_seconds: int
     host: str
     port: int
 
@@ -77,6 +85,7 @@ def load_settings() -> Settings:
         wait_poll_seconds=_float_env("WAIT_POLL_SECONDS", 0.5, 0.05),
         auto_create_delay_seconds=_float_env("AUTO_CREATE_DELAY_SECONDS", 0.2, 0.0),
         auto_delete_delay_seconds=_float_env("AUTO_DELETE_DELAY_SECONDS", 0.1, 0.0),
+        retention_max_seconds=_int_env("RETENTION_MAX_SECONDS", 86400, 1),
         host=os.getenv("HOST", "0.0.0.0"),
         port=int(os.getenv("PORT", "8000")),
     )

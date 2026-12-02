@@ -45,9 +45,11 @@ app = FastAPI(
     title="Kubernetes 有状态 Pod 供盘演练 API",
     description=(
         "FastAPI drill for stateful-Pod PVC provisioning with two capped AZs, "
-        "capacity-held-during-wait, timeout failover, and guaranteed cleanup "
-        "of volumes built by superseded attempts. The `/control` plane drives "
-        "local fake-cloud create/delete results."
+        "capacity-held-during-wait, timeout failover, guaranteed cleanup of "
+        "volumes built by superseded attempts, and StatefulSet scale-down "
+        "volume retention with atomic reclaim by a replacement drill "
+        "(inherit_from_drill). The `/control` plane drives local fake-cloud "
+        "create/delete results."
     ),
     version=__version__,
     lifespan=lifespan,
@@ -112,9 +114,11 @@ async def index(request: Request) -> dict:
         "api": {
             "zones": "GET /api/v1/zones",
             "create_drill": "POST /api/v1/drills",
+            "reclaim_volume": "POST /api/v1/drills {\"inherit_from_drill\": \"drill-...\"}",
             "get_drill": "GET /api/v1/drills/{id}",
             "list_drills": "GET /api/v1/drills",
-            "delete_drill": "DELETE /api/v1/drills/{id}",
+            "retentions": "GET /api/v1/retentions",
+            "delete_drill": "DELETE /api/v1/drills/{id}?retain_seconds=N",
             "volumes": "GET /api/v1/volumes",
         },
         "control": {

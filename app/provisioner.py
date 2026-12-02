@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from .container import Runtime
 from .schemas import DrillCreate
@@ -39,6 +40,16 @@ async def submit_drill(rt: Runtime, payload: DrillCreate) -> Drill:
     drill = await rt.store.create_drill(payload)
     rt.store.spawn(run_supervisor(rt, drill.id))
     return drill
+
+
+async def submit_reclaim(rt: Runtime, payload: DrillCreate) -> Drill:
+    """Claim a retained volume for a replacement drill.
+
+    The returned drill is already ``bound`` to the source volume (no create
+    operation, no supervisor); all validation and the atomic claim happen
+    inside ``Store.claim_retained_drill``.
+    """
+    return await rt.store.claim_retained_drill(payload)
 
 
 async def _wait_create_outcome(op, timeout_seconds: float) -> str:
@@ -222,6 +233,57 @@ async def watch_bound_deletion(
     await delete_volume_with_retry(
         rt, drill_id, attempt_id, volume, mode="bound", initial_dop=dop
     )
+
+
+async def watch_retention_expiry(rt: Runtime, drill_id: str) -> None:
+    """Count down a retention window, then run the EXISTING delete flow.
+
+    The task is spawned per retained drill, so one volume's delete waiting
+    for a control resolve never blocks another expired retention from
+    starting its own delete. A successful claim cancels this task while it is
+    still sleeping (and ``begin_retention_expiry`` re-checks the claim state
+    under the store lock to close the wake-up race).
+    """
+    store = rt.store
+    try:
+        while True:
+            drill = store.get_drill(drill_id)
+            ret = drill.retention
+            if ret is None or ret.state != "active":
+                return
+            delay = ret.retain_until - time.time()
+            if delay <= 0:
+                break
+            await asyncio.sleep(delay)
+
+        started = await store.begin_retention_expiry(drill_id)
+        if started is None:
+            logger.info(
+                "retention watcher for drill %s: retention no longer active "
+                "(claimed/reset); no delete started",
+                drill_id,
+            )
+            return
+        _drill, attempt, dop = started
+        volume = rt.cloud.volumes[dop.volume_id]
+        logger.info(
+            "retention deadline for drill %s reached; reusing delete/retry "
+            "flow for volume %s",
+            drill_id, volume.id,
+        )
+        await delete_volume_with_retry(
+            rt, drill_id, attempt.id, volume, mode="bound", initial_dop=dop
+        )
+    except asyncio.CancelledError:
+        logger.info(
+            "retention watcher for drill %s cancelled (volume claimed or reset)",
+            drill_id,
+        )
+        raise
+    except Exception:  # noqa: BLE001
+        logger.exception("retention watcher crashed for drill %s", drill_id)
+    finally:
+        store.retention_watchers.pop(drill_id, None)
 
 
 async def delete_volume_with_retry(

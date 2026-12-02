@@ -225,6 +225,9 @@ cat <<'EOF'
     -H 'Content-Type: application/json' \
     -d '{"size_gib":10,"create_timeout_seconds":1.0,"late_success_delay_seconds":2.2}'
 
-  # Full automated assertions (47+ checks, spawns its own server):
+  # StatefulSet scale-down volume retention + original-volume reclaim demo:
+  bash scripts/reclaim-demo.sh
+
+  # Full automated assertions (115 checks, spawns its own server):
   python3 scripts/selftest.py --spawn
 EOF

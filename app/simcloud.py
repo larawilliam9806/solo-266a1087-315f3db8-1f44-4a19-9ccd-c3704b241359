@@ -93,6 +93,10 @@ class Volume:
     state: str = "available"
     delete_op_id: Optional[str] = None
     deleted_at: Optional[float] = None
+    # Retention/reclaim audit: how many successor drills took this exact
+    # volume over and which drill currently owns it.
+    reclaim_count: int = 0
+    last_owner_drill_id: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -104,6 +108,8 @@ class Volume:
             "delete_op_id": self.delete_op_id,
             "created_at": self.created_at,
             "deleted_at": self.deleted_at,
+            "reclaim_count": self.reclaim_count,
+            "last_owner_drill_id": self.last_owner_drill_id,
         }
 
 

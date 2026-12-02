@@ -41,6 +41,14 @@ spec:
   selector:
     matchLabels:
       app: web-stateful
+  # StatefulSet 临时缩容（replicas: 0）时保留 PVC/PV；替代 Pod 重新起来后
+  # 按同名 PVC 接回同一个 volumeHandle（同一可用区、同一容量）。
+  # 演练里对应：DELETE /api/v1/drills/{id}?retain_seconds=N 进入 retained，
+  # 新演练 POST /api/v1/drills 带 inherit_from_drill=<旧演练编号> 原子申领原卷
+  # （要求 size_gib 相同、新 zones 包含原 bound_zone、且在 retain_until 之前）。
+  persistentVolumeClaimRetentionPolicy:
+    whenScaled: Retain   # scale down 不删 PVC -> 替代 Pod 可接回原卷
+    whenDeleted: Retain  # 删除 StatefulSet 时也保留，由外部流程决定回收
   template:
     metadata:
       labels:

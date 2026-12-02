@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Body, Query, Request
 
 from .container import Runtime
 from .errors import ApiError
-from .provisioner import submit_drill, watch_bound_deletion
+from .provisioner import submit_drill, submit_reclaim, watch_bound_deletion, watch_retention_expiry
 from .scenario import run_late_switch_scenario
 from .schemas import (
     CreateOpResolve,
@@ -17,9 +17,10 @@ from .schemas import (
     DrillCreate,
     LateSwitchScenarioRequest,
     PolicyUpdate,
+    RetentionDeleteRequest,
 )
 from .simcloud import CloudConflict
-from .store import CapacityError, DrillNotFound, DrillStateConflict
+from .store import CapacityError, DrillNotFound, DrillStateConflict, ReclaimError
 
 api_router = APIRouter(prefix="/api/v1", tags=["drills"])
 control_router = APIRouter(prefix="/control", tags=["simulation-control"])
@@ -52,7 +53,33 @@ async def list_zones(request: Request) -> dict:
 async def create_drill(body: DrillCreate, request: Request) -> dict:
     rt = _rt(request)
     try:
+        if body.inherit_from_drill:
+            drill = await submit_reclaim(rt, body)
+            return {
+                "drill": drill.to_dict(),
+                "reclaim": {
+                    "source_drill_id": body.inherit_from_drill,
+                    "volume_id": drill.bound_volume_id,
+                    "zone": drill.bound_zone,
+                    "size_gib": drill.size_gib,
+                    "reused_existing_volume": True,
+                    "capacity_occupancy_transferred": True,
+                },
+            }
         drill = await submit_drill(rt, body)
+    except ReclaimError as exc:
+        raise ApiError(
+            exc.status_code, exc.code, exc.message, details=exc.details
+        ) from exc
+    except DrillNotFound as exc:
+        if body.inherit_from_drill:
+            raise ApiError(
+                404,
+                "DRILL_NOT_FOUND",
+                f"source drill {body.inherit_from_drill} does not exist; "
+                "cannot reclaim its retained volume",
+            ) from exc
+        raise ApiError(404, "DRILL_NOT_FOUND", f"drill {exc} does not exist") from exc
     except ValueError as exc:
         raise ApiError(400, "INVALID_REQUEST", str(exc)) from exc
     except CapacityError as exc:
@@ -81,12 +108,71 @@ async def get_drill(drill_id: str, request: Request) -> dict:
     return {"drill": drill.to_dict()}
 
 
+@api_router.get(
+    "/retentions",
+    summary="List retained volumes with their reclaim deadlines",
+)
+async def list_retentions(request: Request) -> dict:
+    rt = _rt(request)
+    return {"retentions": rt.store.list_retentions()}
+
+
 @api_router.delete(
     "/drills/{drill_id}",
-    summary="Delete the bound volume of a finished drill",
+    summary=(
+        "Delete the bound volume of a finished drill, or end the drill while "
+        "retaining its volume for reclaim (retain_seconds query/body)"
+    ),
 )
-async def delete_drill(drill_id: str, request: Request) -> dict:
+async def delete_drill(
+    drill_id: str,
+    request: Request,
+    retain_seconds: int | None = Query(
+        default=None,
+        ge=1,
+        le=86400,
+        description="Keep the bound volume for N seconds before automatic expiry deletion.",
+    ),
+    body: RetentionDeleteRequest | None = Body(default=None),
+) -> dict:
     rt = _rt(request)
+    effective_retain = retain_seconds
+    if body is not None:
+        # A JSON body takes precedence over the query parameter.
+        effective_retain = body.retain_seconds
+
+    if effective_retain is not None:
+        if effective_retain > rt.settings.retention_max_seconds:
+            raise ApiError(
+                400,
+                "INVALID_REQUEST",
+                f"retain_seconds={effective_retain} exceeds server maximum "
+                f"RETENTION_MAX_SECONDS={rt.settings.retention_max_seconds}",
+            )
+        try:
+            drill = await rt.store.begin_retention(drill_id, effective_retain)
+        except DrillNotFound as exc:
+            raise ApiError(
+                404, "DRILL_NOT_FOUND", f"drill {drill_id} does not exist"
+            ) from exc
+        except DrillStateConflict as exc:
+            raise ApiError(409, "RETENTION_STATE_CONFLICT", str(exc)) from exc
+
+        watcher = rt.store.spawn(watch_retention_expiry(rt, drill.id))
+        rt.store.retention_watchers[drill.id] = watcher
+        return {
+            "drill": drill.to_dict(),
+            "message": (
+                f"drill ended; volume {drill.bound_volume_id} retained in "
+                f"{drill.bound_zone} until {drill.retention.retain_until_iso} "
+                f"({effective_retain}s). Reclaim before the deadline with "
+                "POST /api/v1/drills using inherit_from_drill=<drill_id>, the "
+                "same size_gib and a zones list containing the original zone; "
+                "if unclaimed, the volume is deleted through the normal flow "
+                "after the deadline."
+            ),
+        }
+
     try:
         drill, attempt, dop, created_new = await rt.store.begin_drill_deletion(drill_id)
     except DrillNotFound as exc:
@@ -196,6 +282,7 @@ async def snapshot(request: Request) -> dict:
             "create_timeout_seconds": rt.settings.create_timeout_seconds,
             "delete_retry_delay_seconds": rt.settings.delete_retry_delay_seconds,
             "wait_poll_seconds": rt.settings.wait_poll_seconds,
+            "retention_max_seconds": rt.settings.retention_max_seconds,
         },
         "policy": rt.cloud.policy_dict(),
         "zones": rt.store.zone_snapshot(),

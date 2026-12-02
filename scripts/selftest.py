@@ -11,6 +11,10 @@ Also covers:
   * new applications accepted while create/delete operations are in flight;
   * delete-result failure -> retry -> success and capacity release;
   * the one-call scripted scenario and the automatic policy mode;
+  * retention window with deadline lookup, atomic reclaim by an old drill id
+    (same size + original zone + before deadline), concurrent-claim single
+    winner, typed rejection reasons with no new disk, expiry-driven reuse of
+    the delete flow with failure retry, and non-blocking concurrent expiries;
   * basic error mappings.
 
 Usage:
@@ -516,6 +520,381 @@ def test_policy_auto_mode_and_errors(client: Client, size: int):
     check("PVC size above schema max -> 422", st == 422, f"{st}")
 
 
+def test_retention_reclaim_before_deadline(client: Client, size: int):
+    print("\n== Phase 7: retain bound volume -> atomic reclaim before deadline ==")
+    client.post("/control/reset")
+
+    # Original bound drill; its first attempt lands in the preferred zone az-a.
+    st, p = client.post("/api/v1/drills", {
+        "name": "reclaim-orig", "zones": ["az-a", "az-b"],
+        "size_gib": size, "create_timeout_seconds": 30})
+    check("reclaim source drill submitted 201", st == 201, f"status={st} payload={p}")
+    src = p["drill"]
+    did = src["drill_id"]
+    op_a = src["attempts"][0]["create_op_id"]
+    check("source first attempt starts in az-a", src["attempts"][0]["zone"] == "az-a")
+    st, res = client.post(f"/control/create-ops/{op_a}/resolve", {"outcome": "created"})
+    assert st == 200, (st, res)
+    vol0 = res["volume"]["volume_id"]
+    bound = wait_drill_status(client, did, "bound")
+    check("source bound to its original volume in az-a",
+          bound["bound_volume_id"] == vol0 and bound["bound_zone"] == "az-a",
+          f"bound={bound['bound_volume_id']}@{bound['bound_zone']}")
+    check("az-a holds the PVC size right after bind",
+          zone_map(client)["az-a"]["held_gib"] == size)
+
+    # End the bound drill with a 30s retention window (query parameter form).
+    st, p = client.delete(f"/api/v1/drills/{did}?retain_seconds=30")
+    check("DELETE with retain_seconds returns 200", st == 200, f"{st} {p}")
+    d = p["drill"]
+    check("source drill moves to status retained", d["status"] == "retained", d["status"])
+    ret = d["retention"]
+    check("retention record carries deadline/volume/zone/size/state",
+          ret is not None and ret["state"] == "active" and ret["volume_id"] == vol0
+          and ret["zone"] == "az-a" and ret["size_gib"] == size
+          and ret["retain_until"] > ret["retained_at"]
+          and ret["remaining_seconds"] > 25, f"retention={ret}")
+    _, gd = client.get(f"/api/v1/drills/{did}")
+    check("deadline is queryable on GET drill (epoch + ISO UTC)",
+          gd["drill"]["retention"]["retain_until"] == ret["retain_until"]
+          and gd["drill"]["retention"]["retain_until_iso"].endswith("Z"))
+    _, rl = client.get("/api/v1/retentions")
+    check("GET /api/v1/retentions lists the active window",
+          any(r["drill_id"] == did and r["state"] == "active"
+              and r["retain_until"] == ret["retain_until"]
+              for r in rl["retentions"]),
+          f"retentions={rl}")
+    zones = zone_map(client)
+    check("capacity STILL occupies the original zone during retention",
+          zones["az-a"]["held_gib"] == size and zones["az-b"]["held_gib"] == 0,
+          f"A={zones['az-a']['held_gib']} B={zones['az-b']['held_gib']}")
+    vols = {v["volume_id"]: v for v in client.get("/api/v1/volumes")[1]["volumes"]}
+    check("retained cloud volume stays available (no delete started)",
+          vols[vol0]["state"] == "available" and vols[vol0]["delete_op_id"] is None)
+
+    # ---- Claim rejections with explicit reasons; none may open a disk ----
+    st, p = client.post("/api/v1/drills", {
+        "name": "reclaim-bad-size", "inherit_from_drill": did,
+        "zones": ["az-a"], "size_gib": size + 1})
+    check("size mismatch -> 409 RECLAIM_SIZE_MISMATCH with details",
+          st == 409 and p["error"]["code"] == "RECLAIM_SIZE_MISMATCH"
+          and p["error"]["details"]["original_size_gib"] == size
+          and p["error"]["details"]["requested_size_gib"] == size + 1,
+          f"{st} {p}")
+
+    st, p = client.post("/api/v1/drills", {
+        "name": "reclaim-bad-zone", "inherit_from_drill": did,
+        "zones": ["az-b"], "size_gib": size})
+    check("original zone missing from runnable zones -> 409 RECLAIM_ZONE_NOT_ALLOWED",
+          st == 409 and p["error"]["code"] == "RECLAIM_ZONE_NOT_ALLOWED"
+          and p["error"]["details"]["original_zone"] == "az-a"
+          and p["error"]["details"]["allowed_zones"] == ["az-b"], f"{st} {p}")
+
+    st, p = client.post("/api/v1/drills", {
+        "name": "reclaim-missing-src", "inherit_from_drill": "drill-does-not-exist",
+        "zones": ["az-a"], "size_gib": size})
+    check("unknown source drill -> 404 DRILL_NOT_FOUND",
+          st == 404 and p["error"]["code"] == "DRILL_NOT_FOUND", f"{st} {p}")
+
+    # A normally bound drill that was never ended with retention is not a source.
+    st, p = client.post("/api/v1/drills", {
+        "name": "reclaim-plain-src", "zones": ["az-b"],
+        "size_gib": size, "create_timeout_seconds": 30})
+    check("plain source drill submitted 201", st == 201, f"{st} {p}")
+    pid = p["drill"]["drill_id"]
+    pop = p["drill"]["attempts"][0]["create_op_id"]
+    client.post(f"/control/create-ops/{pop}/resolve", {"outcome": "created"})
+    plain_bound = wait_drill_status(client, pid, "bound")
+    pvol = plain_bound["bound_volume_id"]
+    st, p = client.post("/api/v1/drills", {
+        "name": "reclaim-from-bound", "inherit_from_drill": pid,
+        "zones": ["az-b"], "size_gib": size})
+    check("claim from a non-retained bound drill -> 409 RETENTION_NOT_ACTIVE",
+          st == 409 and p["error"]["code"] == "RETENTION_NOT_ACTIVE", f"{st} {p}")
+
+    vols_after_fail = {v["volume_id"] for v in client.get("/api/v1/volumes")[1]["volumes"]}
+    check("every failed claim created NO new cloud volume (no empty disk)",
+          vols_after_fail == {vol0, pvol}, f"volumes={sorted(vols_after_fail)}")
+
+    # ---- Concurrent claims of the same retained volume: exactly one wins ----
+    def claim(i: int):
+        return client.post("/api/v1/drills", {
+            "name": f"reclaim-race-{i}", "inherit_from_drill": did,
+            "zones": ["az-a", "az-b"], "size_gib": size})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(claim, range(2)))
+    wins = [(st, p) for st, p in responses if st == 201]
+    loses = [(st, p) for st, p in responses if st != 201]
+    check("two concurrent claims -> exactly one 201",
+          len(wins) == 1, f"statuses={[st for st, _ in responses]}")
+    check("the losing concurrent claim -> 409 VOLUME_ALREADY_CLAIMED",
+          len(loses) == 1 and loses[0][0] == 409
+          and loses[0][1]["error"]["code"] == "VOLUME_ALREADY_CLAIMED",
+          f"losers={[(st, p.get('error', {}).get('code')) for st, p in loses]}")
+
+    win_drill = wins[0][1]["drill"]
+    new_did = win_drill["drill_id"]
+    check("winner is bound to the SAME volume id in the original zone",
+          win_drill["status"] == "bound"
+          and win_drill["bound_volume_id"] == vol0
+          and win_drill["bound_zone"] == "az-a",
+          f"bound={win_drill['bound_volume_id']}@{win_drill['bound_zone']}")
+    check("winner reuses the volume: no create op / no new volume id",
+          win_drill["attempts"][0]["create_op_id"] is None
+          and win_drill["attempts"][0]["volume_id"] == vol0
+          and win_drill["attempts"][0]["reason"] == "reclaim_inherited_volume")
+
+    src_now = get_drill(client, did)
+    check("source retention recorded the winner",
+          src_now["retention"]["state"] == "claimed"
+          and src_now["retention"]["claimed_by_drill_id"] == new_did
+          and src_now["retention"]["claimed_at"] is not None)
+    check("source attempt handed off occupancy and never started a delete",
+          src_now["attempts"][0]["capacity_held"] is False
+          and src_now["attempts"][0]["state"] == "reclaimed"
+          and src_now["attempts"][0]["delete_op_ids"] == [])
+
+    zones = zone_map(client)
+    occ_a = {o["drill_id"] for o in zones["az-a"]["occupancy"]}
+    check("original zone occupancy size unchanged and attributed to new drill",
+          zones["az-a"]["held_gib"] == size and new_did in occ_a and did not in occ_a,
+          f"held={zones['az-a']['held_gib']} occupancy={occ_a}")
+
+    vols = {v["volume_id"]: v for v in client.get("/api/v1/volumes")[1]["volumes"]}
+    check("inherited volume stays available with reclaim audit fields",
+          vols[vol0]["state"] == "available"
+          and vols[vol0]["reclaim_count"] >= 1
+          and vols[vol0]["last_owner_drill_id"] == new_did)
+
+    st, p = client.post("/api/v1/drills", {
+        "name": "reclaim-after-race", "inherit_from_drill": did,
+        "zones": ["az-a"], "size_gib": size})
+    check("a later sequential claim is rejected as already claimed",
+          st == 409 and p["error"]["code"] == "VOLUME_ALREADY_CLAIMED", f"{st} {p}")
+
+    # The successor drill deletes the taken-over volume through the ORIGINAL API.
+    st, p = client.delete(f"/api/v1/drills/{new_did}")
+    check("new owner DELETE starts deletion of the inherited volume",
+          st == 200 and p["drill"]["status"] == "deleting"
+          and bool(p["drill"]["attempts"][0]["delete_op_ids"]), f"{st} {p}")
+    dop_new = p["drill"]["attempts"][0]["delete_op_ids"][-1]
+    dop_row = next(o for o in client.get("/control/delete-ops")[1]["delete_operations"]
+                   if o["id"] == dop_new)
+    check("the new owner's delete op targets the inherited volume id",
+          dop_row["volume_id"] == vol0, f"dop={dop_row}")
+    st, res = client.post(f"/control/delete-ops/{dop_new}/resolve",
+                          {"outcome": "deleted"})
+    check("new owner delete resolved deleted",
+          st == 200 and res["operation"]["status"] == "deleted")
+    wait_drill_status(client, new_did, "deleted")
+    zones = zone_map(client)
+    check("az-a capacity released after the NEW drill's delete confirmed",
+          zones["az-a"]["held_gib"] == 0, f"held={zones['az-a']['held_gib']}")
+    vols = {v["volume_id"]: v for v in client.get("/api/v1/volumes")[1]["volumes"]}
+    check("inherited volume recorded deleted via its new owner",
+          vols[vol0]["state"] == "deleted")
+
+    # Clean up the non-retention az-b source drill.
+    st, p = client.delete(f"/api/v1/drills/{pid}")
+    dop_p = p["drill"]["attempts"][0]["delete_op_ids"][-1]
+    client.post(f"/control/delete-ops/{dop_p}/resolve", {"outcome": "deleted"})
+    wait_drill_status(client, pid, "deleted")
+    zones = zone_map(client)
+    check("Phase 7 cleanup returns all capacity to both zones",
+          zones["az-a"]["held_gib"] == 0 and zones["az-b"]["held_gib"] == 0,
+          f"A={zones['az-a']['held_gib']} B={zones['az-b']['held_gib']}")
+
+
+def test_retention_expiry_and_concurrent_deletes(client: Client, size: int):
+    print("\n== Phase 8: deadline boundary + automatic expiry recycle ==")
+    client.post("/control/reset")
+
+    # 8a: a SHORT retention is claimed before the deadline; after the original
+    # deadline has passed the old watcher must not have deleted the volume.
+    st, p = client.post("/api/v1/drills", {
+        "name": "exp-boundary-src", "zones": ["az-a"],
+        "size_gib": size, "create_timeout_seconds": 30})
+    check("boundary source submitted 201", st == 201, f"{st} {p}")
+    bid = p["drill"]["drill_id"]
+    bop = p["drill"]["attempts"][0]["create_op_id"]
+    client.post(f"/control/create-ops/{bop}/resolve", {"outcome": "created"})
+    bb = wait_drill_status(client, bid, "bound")
+    vb = bb["bound_volume_id"]
+
+    st, p = client.delete(f"/api/v1/drills/{bid}?retain_seconds=2")
+    check("boundary source retained for 2s",
+          st == 200 and p["drill"]["retention"]["state"] == "active", f"{st} {p}")
+    deadline = p["drill"]["retention"]["retain_until"]
+
+    time.sleep(0.3)
+    st, p = client.post("/api/v1/drills", {
+        "name": "exp-boundary-new", "inherit_from_drill": bid,
+        "zones": ["az-a"], "size_gib": size})
+    check("valid claim before a short deadline succeeds 201", st == 201, f"{st} {p}")
+    bnid = p["drill"]["drill_id"]
+    check("short-window claim reuses the same volume",
+          p["drill"]["bound_volume_id"] == vb and p["drill"]["bound_zone"] == "az-a")
+
+    while time.time() < deadline + 1.2:  # well past the original deadline
+        time.sleep(0.05)
+    src = get_drill(client, bid)
+    check("past the old deadline the OLD source has no delete op (watcher cancelled)",
+          src["retention"]["state"] == "claimed"
+          and src["attempts"][0]["delete_op_ids"] == []
+          and src["attempts"][0]["state"] == "reclaimed",
+          f"status={src['status']} ret={src['retention']['state']} "
+          f"delops={src['attempts'][0]['delete_op_ids']}")
+    vols = {v["volume_id"]: v for v in client.get("/api/v1/volumes")[1]["volumes"]}
+    check("taken-over volume still available after the old deadline",
+          vols[vb]["state"] == "available")
+
+    st, p = client.delete(f"/api/v1/drills/{bnid}")
+    dop_b = p["drill"]["attempts"][0]["delete_op_ids"][-1]
+    client.post(f"/control/delete-ops/{dop_b}/resolve", {"outcome": "deleted"})
+    wait_drill_status(client, bnid, "deleted")
+    check("boundary chain releases az-a capacity via the new owner",
+          zone_map(client)["az-a"]["held_gib"] == 0)
+
+    # 8b: an unclaimed retention crosses the deadline -> the EXISTING delete
+    # flow starts automatically; a claim after the deadline is rejected;
+    # the first delete fails and a retry succeeds before capacity returns.
+    st, p = client.post("/api/v1/drills", {
+        "name": "expire-main", "zones": ["az-a"],
+        "size_gib": size, "create_timeout_seconds": 30})
+    check("expiry source submitted 201", st == 201, f"{st} {p}")
+    eid = p["drill"]["drill_id"]
+    eop = p["drill"]["attempts"][0]["create_op_id"]
+    client.post(f"/control/create-ops/{eop}/resolve", {"outcome": "created"})
+    eb = wait_drill_status(client, eid, "bound")
+    ve = eb["bound_volume_id"]
+
+    st, p = client.delete(f"/api/v1/drills/{eid}?retain_seconds=2")
+    check("expiry source retained for 2s", st == 200 and p["drill"]["status"] == "retained")
+    edeadline = p["drill"]["retention"]["retain_until"]
+
+    def auto_delete_started():
+        d = get_drill(client, eid)
+        a0 = d["attempts"][0]
+        if a0["delete_op_ids"] and d["status"] == "deleting":
+            return a0
+        return None
+
+    a0 = wait_for(auto_delete_started, timeout=10, what="automatic expiry delete op")
+    dop_e1 = a0["delete_op_ids"][-1]
+    check("unclaimed expired volume automatically entered the delete flow",
+          a0["state"] == "deleting" and bool(dop_e1), f"attempt={a0}")
+
+    while time.time() < edeadline + 0.2:  # make sure the deadline is over
+        time.sleep(0.05)
+    st, p = client.post("/api/v1/drills", {
+        "name": "expire-late-claim", "inherit_from_drill": eid,
+        "zones": ["az-a"], "size_gib": size})
+    check("claim after deadline -> 409 RETENTION_EXPIRED with deadline details",
+          st == 409 and p["error"]["code"] == "RETENTION_EXPIRED"
+          and p["error"]["details"]["volume_id"] == ve
+          and "retain_until_iso" in p["error"]["details"], f"{st} {p}")
+    check("capacity still held while the expiry delete receipt is pending",
+          zone_map(client)["az-a"]["held_gib"] == size)
+
+    st, res = client.post(f"/control/delete-ops/{dop_e1}/resolve",
+                          {"outcome": "failed", "error": "simulated expiry delete 500"})
+    check("automatic expiry delete first op resolved failed",
+          st == 200 and res["operation"]["status"] == "failed")
+
+    def retry_started():
+        d = get_drill(client, eid)
+        a = d["attempts"][0]
+        if len(a["delete_op_ids"]) >= 2:
+            return a
+        return None
+
+    att = wait_for(retry_started, timeout=10, what="expiry delete retry op")
+    dop_e2 = att["delete_op_ids"][-1]
+    check("expiry delete failure retried with a NEW delete operation",
+          dop_e2 != dop_e1 and att["delete_failures"] >= 1,
+          f"ops={att['delete_op_ids']} failures={att['delete_failures']}")
+    check("capacity remains held through expiry delete failure/retry",
+          zone_map(client)["az-a"]["held_gib"] == size)
+
+    st, _ = client.post(f"/control/delete-ops/{dop_e2}/resolve", {"outcome": "deleted"})
+    check("expiry retry delete resolved deleted", st == 200)
+    wait_drill_status(client, eid, "deleted", timeout=10)
+    ed = get_drill(client, eid)
+    check("expired drill deleted and its retention record marked deleted",
+          ed["status"] == "deleted" and ed["retention"]["state"] == "deleted"
+          and ed["retention"]["deleted_at"] is not None)
+    check("expired volume capacity returned only after delete confirmed",
+          zone_map(client)["az-a"]["held_gib"] == 0)
+    vols = {v["volume_id"]: v for v in client.get("/api/v1/volumes")[1]["volumes"]}
+    check("expired volume recorded as deleted in the cloud",
+          vols[ve]["state"] == "deleted")
+
+    # 8c: staggered deadlines prove a delete waiting for a receipt never blocks
+    # another expired retention from starting its own delete. Two 10Gi drills
+    # fit in az-a both on the 20Gi compose cap and the 30Gi spawn cap.
+    st, p1 = client.post("/api/v1/drills", {
+        "name": "exp-multi-1", "zones": ["az-a"],
+        "size_gib": size, "create_timeout_seconds": 30})
+    check("multi-1 submitted 201", st == 201, f"{st} {p1}")
+    id1 = p1["drill"]["drill_id"]
+    st, p2 = client.post("/api/v1/drills", {
+        "name": "exp-multi-2", "zones": ["az-a"],
+        "size_gib": size, "create_timeout_seconds": 30})
+    check("multi-2 submitted 201 (two PVCs fit the zone cap)",
+          st == 201, f"{st} {p2}")
+    id2 = p2["drill"]["drill_id"]
+    client.post(f"/control/create-ops/{p1['drill']['attempts'][0]['create_op_id']}/resolve",
+               {"outcome": "created"})
+    client.post(f"/control/create-ops/{p2['drill']['attempts'][0]['create_op_id']}/resolve",
+               {"outcome": "created"})
+    wait_drill_status(client, id1, "bound")
+    wait_drill_status(client, id2, "bound")
+    check("both multi drills occupy 2*size in az-a",
+          zone_map(client)["az-a"]["held_gib"] == 2 * size,
+          f"held={zone_map(client)['az-a']['held_gib']}")
+
+    # Stagger: id1 expires after 1s, id2 after 3s.
+    client.delete(f"/api/v1/drills/{id1}?retain_seconds=1")
+    st, p = client.delete(f"/api/v1/drills/{id2}?retain_seconds=3")
+    check("multi-2 retention accepted", st == 200, f"{st} {p}")
+
+    def dop_of(did: str):
+        d = get_drill(client, did)
+        a = d["attempts"][0]
+        return a["delete_op_ids"][-1] if a["delete_op_ids"] else None
+
+    dop_m1 = wait_for(lambda: dop_of(id1), timeout=10, what="multi-1 expiry dop")
+    d2 = get_drill(client, id2)
+    check("while the first delete is pending, the second retention stays active",
+          d2["status"] == "retained" and d2["retention"]["state"] == "active",
+          f"status={d2['status']} ret={d2['retention']['state']}")
+    dop_m2 = wait_for(lambda: dop_of(id2), timeout=10, what="multi-2 expiry dop")
+    check("second expired volume started its OWN delete while first waits",
+          bool(dop_m2) and dop_m2 != dop_m1, f"{dop_m1} vs {dop_m2}")
+    ops = {o["id"]: o for o in client.get("/control/delete-ops")[1]["delete_operations"]}
+    check("both delete operations are independently pending",
+          ops.get(dop_m1, {}).get("status") == "pending"
+          and ops.get(dop_m2, {}).get("status") == "pending",
+          f"{ops.get(dop_m1, {}).get('status')} / {ops.get(dop_m2, {}).get('status')}")
+
+    client.post(f"/control/delete-ops/{dop_m1}/resolve", {"outcome": "deleted"})
+    wait_drill_status(client, id1, "deleted")
+    check("first delete confirmed -> its capacity released; second still held",
+          zone_map(client)["az-a"]["held_gib"] == size,
+          f"held={zone_map(client)['az-a']['held_gib']}")
+    ops = {o["id"]: o for o in client.get("/control/delete-ops")[1]["delete_operations"]}
+    check("second delete op still pending after the first completed",
+          ops[dop_m2]["status"] == "pending")
+
+    client.post(f"/control/delete-ops/{dop_m2}/resolve", {"outcome": "deleted"})
+    wait_drill_status(client, id2, "deleted")
+    zones = zone_map(client)
+    check("second delete confirmed -> all zone capacity returned",
+          zones["az-a"]["held_gib"] == 0 and zones["az-b"]["held_gib"] == 0,
+          f"A={zones['az-a']['held_gib']} B={zones['az-b']['held_gib']}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=os.getenv("BASE_URL", "http://127.0.0.1:8000"))
@@ -554,6 +933,8 @@ def main() -> int:
         test_deletion_window_and_retry(client, size)
         test_scripted_scenario(client, size)
         test_policy_auto_mode_and_errors(client, size)
+        test_retention_reclaim_before_deadline(client, size)
+        test_retention_expiry_and_concurrent_deletes(client, size)
         client.post("/control/reset")
     except AssertionError as exc:
         print(f"\nSELF-TEST ABORTED: {exc}", file=sys.stderr)

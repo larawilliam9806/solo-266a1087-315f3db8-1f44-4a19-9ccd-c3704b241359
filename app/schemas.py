@@ -32,6 +32,33 @@ class DrillCreate(BaseModel):
         default=None, ge=0.2, le=300,
         description="Wait for a create result before failing over; defaults to server setting.",
     )
+    inherit_from_drill: str | None = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Old drill id whose retained volume should be taken over by this new "
+            "drill (StatefulSet scale-down -> replacement Pod reattaches the same "
+            "volume). Requires the same size_gib, the original zone in zones, and "
+            "a still-active retention before retain_until; the claim is atomic and "
+            "reuses the existing volume id (no new disk is created)."
+        ),
+    )
+
+
+class RetentionDeleteRequest(BaseModel):
+    """Optional body for ``DELETE /api/v1/drills/{id}``.
+
+    When ``retain_seconds`` is a positive value the bound volume is kept for
+    that many seconds instead of being deleted immediately; the drill enters
+    ``retained`` with a ``retain_until`` deadline and the zone capacity stays
+    occupied for the whole window. The same value may be passed as the
+    ``?retain_seconds=`` query parameter.
+    """
+
+    retain_seconds: int = Field(
+        ..., ge=1, le=86400,
+        description="Keep the bound volume for this many seconds before automatic expiry deletion.",
+    )
 
 
 class CreateOpResolve(BaseModel):

@@ -28,6 +28,10 @@ services:
       DELETE_RETRY_DELAY_SECONDS: "1"
       # Poll interval when a failover waits for capacity to free.
       WAIT_POLL_SECONDS: "0.5"
+      # Upper bound for DELETE /drills/{id}?retain_seconds=N (volume
+      # retention for scale-down -> replacement Pod reclaim). Demo scripts
+      # use a few seconds; the default ceiling is 86400 (24h).
+      RETENTION_MAX_SECONDS: "3600"
       HOST: "0.0.0.0"
       PORT: "8000"
     healthcheck:
